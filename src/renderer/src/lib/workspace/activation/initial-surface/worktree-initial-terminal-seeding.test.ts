@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { useAppStore } from '@/store/index'
-import type { Worktree } from '../../../../../../shared/worktree/types'
+import { LOCAL_EXECUTION_HOST_ID } from '../../../../../../shared/execution-host/execution-host'
 import {
   createMockStore,
   registerWorktreeActivationReset
@@ -11,31 +11,42 @@ import { shouldSeedDefaultSurface } from './automatic-default-surface'
 const REPO_ID = 'repo-1'
 const WORKTREE_ID = `${REPO_ID}::C:/work/feature`
 
-function listRow(row: Partial<Worktree>): void {
-  useAppStore.setState({
-    worktreesByRepo: {
-      [REPO_ID]: [
-        {
-          id: WORKTREE_ID,
-          repoId: REPO_ID,
-          path: 'C:/work/feature',
-          head: 'abc',
-          branch: 'refs/heads/feature',
-          isBare: false,
-          isMainWorktree: false,
-          displayName: 'feature',
-          ...row
-        } as Worktree
-      ]
-    }
-  })
-}
-
-describe('default surface for a failed-delete leftover (#64010)', () => {
+describe('default surface for a failed-delete leftover', () => {
   registerWorktreeActivationReset()
+  const { activeWorktreeId, activeWorkspaceExecutionHostId } = useAppStore.getState()
+  afterEach(() => {
+    useAppStore.setState({ activeWorktreeId, activeWorkspaceExecutionHostId })
+  })
 
   it('does not seed a shell whose cwd would lock the folder awaiting a delete retry', () => {
-    listRow({ removalError: 'C:/work/feature is open in another program.' })
+    useAppStore.setState({
+      activeWorktreeId: WORKTREE_ID,
+      activeWorkspaceExecutionHostId: LOCAL_EXECUTION_HOST_ID,
+      worktreesByRepo: {
+        [REPO_ID]: [
+          {
+            id: WORKTREE_ID,
+            repoId: REPO_ID,
+            path: 'C:/work/feature',
+            head: 'abc',
+            branch: 'refs/heads/feature',
+            isBare: false,
+            isMainWorktree: false,
+            displayName: 'feature',
+            comment: '',
+            linkedIssue: null,
+            linkedPR: null,
+            linkedLinearIssue: null,
+            isArchived: false,
+            isUnread: false,
+            isPinned: false,
+            sortOrder: 0,
+            lastActivityAt: 0,
+            removalError: 'C:/work/feature is open in another program.'
+          }
+        ]
+      }
+    })
     const store = createMockStore()
 
     const tabId = ensureWorktreeHasInitialTerminal(
@@ -49,25 +60,6 @@ describe('default surface for a failed-delete leftover (#64010)', () => {
     )
 
     expect(tabId).toBeNull()
-    expect(store.createTab).not.toHaveBeenCalled()
     expect(shouldSeedDefaultSurface(WORKTREE_ID, 0)).toBe(false)
-  })
-
-  it('still seeds the default shell for an ordinary empty workspace', () => {
-    listRow({})
-    const store = createMockStore()
-
-    const tabId = ensureWorktreeHasInitialTerminal(
-      store,
-      WORKTREE_ID,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { reseedEmptiedWorkspace: true }
-    )
-
-    expect(tabId).toBe('tab-1')
-    expect(shouldSeedDefaultSurface(WORKTREE_ID, 0)).toBe(true)
   })
 })

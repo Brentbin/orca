@@ -1,17 +1,17 @@
 import { useAppStore } from '@/store'
 import { shouldAutoCreateInitialTerminal } from '@/lib/workspace/activation/initial-surface/initial-terminal'
 import { hasSplitLandingGroup } from '@/store/slices/tabs/split-landing-groups'
+import { onScreenHostId } from '@/store/slices/workspace-attention/workspace-unread-flag-reads'
 import type { ExecutionHostId } from '../../../../../../shared/execution-host/execution-host'
 
-/** A failed delete keeps its leftover listed for Delete to retry, with its terminals already retired;
- *  a default shell there holds the folder open as its cwd (Windows) and fails the retry (#64010). */
+/** A default shell in a failed-delete leftover holds the folder open (Windows) and fails the retry. */
 export function awaitsWorktreeDeleteRetry(
   worktreeId: string,
   executionHostId?: ExecutionHostId
 ): boolean {
-  return Boolean(
-    useAppStore.getState().getKnownWorktreeById(worktreeId, executionHostId)?.removalError
-  )
+  const state = useAppStore.getState()
+  const host = executionHostId ?? onScreenHostId(state, worktreeId) ?? undefined
+  return Boolean(state.getKnownWorktreeById(worktreeId, host)?.removalError)
 }
 
 /** Automatic default-surface creation; a waiting split chooser is the surface the user left. Recovery inventory keeps the plain count. */

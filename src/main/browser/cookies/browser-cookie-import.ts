@@ -14,14 +14,23 @@ export async function importCookiesFromBrowser(
   if (options.signal?.aborted) {
     return { ok: false, reason: 'Import was canceled.' }
   }
+  // Bound the freshness watermark before snapshot acquisition so cookies written mid-import stay newer.
+  const startedAt = Date.now()
   const result =
     browser.family === 'firefox'
       ? await importCookiesFromFirefox(browser, targetPartition, options)
       : browser.family === 'safari'
         ? await importCookiesFromSafari(browser, targetPartition, options)
         : await importChromiumCookies(browser, targetPartition, options)
-  if (result.ok && result.summary.importedCookies > 0 && options.saveSessionCookies !== false) {
-    await saveSessionCookiesAfterImport(targetPartition)
+  if (result.ok && result.summary.importedCookies > 0) {
+    if (options.saveSessionCookies !== false) {
+      await saveSessionCookiesAfterImport(targetPartition)
+    }
+    void import('./sign-in-import/browser-sign-in-import-memory')
+      .then(({ recordSignInCookieImport }) =>
+        recordSignInCookieImport(targetPartition, options.sites, startedAt)
+      )
+      .catch(() => {})
   }
   return result
 }

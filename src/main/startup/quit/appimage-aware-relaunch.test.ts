@@ -5,23 +5,29 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as ProcessHost from '@orca/process-host'
+import { FD_CLOSING_EXEC_ARGS } from '../../daemon/launch/daemon-fd-closing-exec'
 import { appImageAwareRelaunch } from './appimage-aware-relaunch'
 
-const { relaunch, spawned } = vi.hoisted(() => {
+const { relaunch, resolveProviderExecPath, spawnProcess, spawned } = vi.hoisted(() => {
   const children: ChildProcess[] = []
-  return { relaunch: vi.fn(), spawned: children }
+  return {
+    relaunch: vi.fn(),
+    resolveProviderExecPath: vi.fn(),
+    spawnProcess: vi.fn(),
+    spawned: children
+  }
 })
 
 vi.mock('electron', () => ({ app: { relaunch } }))
+vi.mock('../../provider-process/provider-exec-path', () => ({ resolveProviderExecPath }))
 vi.mock('@orca/process-host', async (importActual) => {
   const actual = await importActual<typeof ProcessHost>()
-  return {
-    spawnProcess: vi.fn((...args: Parameters<typeof actual.spawnProcess>) => {
-      const child = actual.spawnProcess(...args)
-      spawned.push(child)
-      return child
-    })
-  }
+  spawnProcess.mockImplementation((...args: Parameters<typeof actual.spawnProcess>) => {
+    const child = actual.spawnProcess(...args)
+    spawned.push(child)
+    return child
+  })
+  return { spawnProcess }
 })
 
 const MOUNT = '/tmp/.mount_orcaAbc'
@@ -40,6 +46,8 @@ function simulate(platform: NodeJS.Platform, execPath: string, env: NodeJS.Proce
 
 beforeEach(() => {
   relaunch.mockReset()
+  resolveProviderExecPath.mockReset()
+  spawnProcess.mockClear()
   scratch = mkdtempSync(join(tmpdir(), 'orca-appimage-relaunch-'))
 })
 
@@ -82,31 +90,63 @@ it.each(keepsElectronRelaunch)(
 
 // The helper's POSIX shell only ever runs on Linux.
 describe.skipIf(process.platform === 'win32')('FUSE-mounted AppImage', () => {
-  it('runs the AppImage file with the original args and a clean env only after this process exits', async () => {
-    const appImage = join(scratch, 'orca.AppImage')
-    const output = join(scratch, 'relaunched')
+  let appImage = ''
+  let output = ''
+  let fdClosingExec = ''
+
+  beforeEach(() => {
+    appImage = join(scratch, 'orca.AppImage')
+    output = join(scratch, 'relaunched')
+    // Stands in for orca-provider-exec, which execs its command in place without inherited fds.
+    fdClosingExec = join(scratch, 'orca-provider-exec')
     writeFileSync(
       appImage,
       `#!/bin/sh\n{ printf '%s\\n' "$@"; printf '%s\\n' "\${APPDIR-unset}" "$PATH"; } > '${output}'\n`
     )
+    writeFileSync(
+      fdClosingExec,
+      `#!/bin/sh\n[ "$1" = ${FD_CLOSING_EXEC_ARGS[0]} ] && [ "$2" = ${FD_CLOSING_EXEC_ARGS[1]} ] || exit 64\nshift 2\nexec "$@"\n`
+    )
     chmodSync(appImage, 0o755)
+    chmodSync(fdClosingExec, 0o755)
     simulate('linux', `${MOUNT}/orca-ide`, {
       APPIMAGE: appImage,
       APPDIR: MOUNT,
       PATH: `${MOUNT}/usr/bin:/usr/bin:/bin`
     })
+  })
+
+  async function exitThisProcess(): Promise<void> {
+    const [helper] = spawned
+    // Closing stdin stands in for this process exiting.
+    helper!.stdin!.end()
+    await once(helper!, 'exit')
+  }
+
+  it('runs the AppImage file through the fd-closing exec with the original args and a clean env only after this process exits', async () => {
+    resolveProviderExecPath.mockReturnValue(fdClosingExec)
 
     const args = ['--flag', '/home/u/my repo', `$(touch ${scratch}/injected) "q" *;`]
     expect(appImageAwareRelaunch({ args })).toBe(true)
     expect(relaunch).not.toHaveBeenCalled()
-    const [helper] = spawned
+    expect(resolveProviderExecPath).toHaveBeenCalledExactlyOnceWith('linux')
+    expect(spawnProcess.mock.calls[0]?.[0]).toMatchObject({
+      program: fdClosingExec,
+      args: [
+        ...FD_CLOSING_EXEC_ARGS,
+        '/bin/sh',
+        '-c',
+        expect.any(String),
+        'orca-relaunch',
+        appImage,
+        ...args
+      ]
+    })
     // ast-grep-ignore: test-no-real-time-wait -- proving the AppImage has not run yet needs a bounded real-time window
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(existsSync(output)).toBe(false)
 
-    // Closing stdin stands in for this process exiting.
-    helper!.stdin!.end()
-    await once(helper!, 'exit')
+    await exitThisProcess()
     expect(readFileSync(output, 'utf8').split('\n')).toEqual([
       ...args,
       'unset',
@@ -114,5 +154,29 @@ describe.skipIf(process.platform === 'win32')('FUSE-mounted AppImage', () => {
       ''
     ])
     expect(existsSync(join(scratch, 'injected'))).toBe(false)
+  })
+
+  it.each([
+    ['is missing', () => join(scratch, 'missing')],
+    [
+      'cannot be located yet',
+      () => {
+        throw new Error('AppEnvironment not initialized')
+      }
+    ]
+  ])('still relaunches through /bin/sh when the fd-closing exec %s', async (_, resolve) => {
+    resolveProviderExecPath.mockImplementation(resolve)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    expect(appImageAwareRelaunch({ args: ['--flag'] })).toBe(true)
+    expect(spawnProcess.mock.calls[0]?.[0]).toMatchObject({
+      program: '/bin/sh',
+      args: ['-c', expect.any(String), 'orca-relaunch', appImage, '--flag']
+    })
+    expect(warn).toHaveBeenCalledOnce()
+
+    await exitThisProcess()
+    expect(readFileSync(output, 'utf8').split('\n')[0]).toBe('--flag')
+    warn.mockRestore()
   })
 })
